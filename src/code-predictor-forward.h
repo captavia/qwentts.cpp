@@ -46,6 +46,7 @@
 #include "qt-error.h"
 #include "sampling.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -113,9 +114,26 @@ static struct ggml_tensor * code_predictor_layer_forward(struct ggml_context *  
     struct ggml_tensor * h = ggml_rms_norm(ctx, x, eps);
     h                      = ggml_mul(ctx, h, layer.input_norm_w);
 
-    struct ggml_tensor * q = ggml_mul_mat(ctx, layer.attn.q_proj_w, h);
-    struct ggml_tensor * k = ggml_mul_mat(ctx, layer.attn.k_proj_w, h);
-    struct ggml_tensor * v = ggml_mul_mat(ctx, layer.attn.v_proj_w, h);
+    struct ggml_tensor * q;
+    struct ggml_tensor * k;
+    struct ggml_tensor * v;
+    if (layer.attn.qkv_proj_w) {
+        const int            q_dim  = n_q_heads * hd;
+        const int            kv_dim = n_kv * hd;
+        struct ggml_tensor * qkv    = ggml_mul_mat(ctx, layer.attn.qkv_proj_w, h);
+        q                           = ggml_view_2d(ctx, qkv, q_dim, TN, qkv->nb[1], 0);
+        k                           = ggml_view_2d(ctx, qkv, kv_dim, TN, qkv->nb[1], (size_t) q_dim * sizeof(float));
+        v                           = ggml_view_2d(ctx, qkv, kv_dim, TN, qkv->nb[1], (size_t) (q_dim + kv_dim) * sizeof(float));
+        if (TN > 1) {
+            q = ggml_cont(ctx, q);
+            k = ggml_cont(ctx, k);
+            v = ggml_cont(ctx, v);
+        }
+    } else {
+        q = ggml_mul_mat(ctx, layer.attn.q_proj_w, h);
+        k = ggml_mul_mat(ctx, layer.attn.k_proj_w, h);
+        v = ggml_mul_mat(ctx, layer.attn.v_proj_w, h);
+    }
 
     q = ggml_reshape_3d(ctx, q, hd, n_q_heads, TN);
     k = ggml_reshape_3d(ctx, k, hd, n_kv, TN);
@@ -137,10 +155,15 @@ static struct ggml_tensor * code_predictor_layer_forward(struct ggml_context *  
     // [hd, heads, T*N] unflattens to [hd, heads, T, N], permutes to
     // [hd, T, heads, N] and lands at the kv_rows [T, 1, N] destinations,
     // broadcast across the n_kv head dim.
-    struct ggml_tensor * k_perm =
-        ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, k, hd, n_kv, T, N), 0, 2, 1, 3));
-    struct ggml_tensor * v_perm =
-        ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, v, hd, n_kv, T, N), 0, 2, 1, 3));
+    struct ggml_tensor * k_perm;
+    struct ggml_tensor * v_perm;
+    if (T == 1) {
+        k_perm = ggml_reshape_4d(ctx, k, hd, 1, n_kv, N);
+        v_perm = ggml_reshape_4d(ctx, v, hd, 1, n_kv, N);
+    } else {
+        k_perm = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, k, hd, n_kv, T, N), 0, 2, 1, 3));
+        v_perm = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, v, hd, n_kv, T, N), 0, 2, 1, 3));
+    }
 
     struct ggml_tensor * k_sets = ggml_view_4d(ctx, k4, hd, k4->ne[1], n_kv, N, k4->nb[1], k4->nb[2], k4->nb[3], 0);
     struct ggml_tensor * v_sets = ggml_view_4d(ctx, v4, hd, v4->ne[1], n_kv, N, v4->nb[1], v4->nb[2], v4->nb[3], 0);
@@ -153,7 +176,8 @@ static struct ggml_tensor * code_predictor_layer_forward(struct ggml_context *  
 
     // Q [hd, n_q_heads, T, N] -> [hd, T, n_q_heads, N] for
     // flash_attn_ext, taken as a view like the talker path does.
-    struct ggml_tensor * q_p = ggml_permute(ctx, ggml_reshape_4d(ctx, q, hd, n_q_heads, T, N), 0, 2, 1, 3);
+    struct ggml_tensor * q_p = (T == 1) ? ggml_reshape_4d(ctx, q, hd, 1, n_q_heads, N) :
+                                          ggml_permute(ctx, ggml_reshape_4d(ctx, q, hd, n_q_heads, T, N), 0, 2, 1, 3);
 
     // Clamp V before attention when clamp_fp16 is set, same rationale
     // as the talker block: sub Ampere CUDA tensor cores accumulate in
@@ -185,12 +209,24 @@ static struct ggml_tensor * code_predictor_layer_forward(struct ggml_context *  
     struct ggml_tensor * h2 = ggml_rms_norm(ctx, x, eps);
     h2                      = ggml_mul(ctx, h2, layer.post_attn_norm_w);
 
-    // gate and up mul_mats adjacent to the GLU node: the CUDA backend
-    // fuses the three into one kernel (ggml_cuda_should_fuse_mul_mat).
-    struct ggml_tensor * gate = ggml_mul_mat(ctx, layer.mlp.gate_proj_w, h2);
-    struct ggml_tensor * up   = ggml_mul_mat(ctx, layer.mlp.up_proj_w, h2);
-    struct ggml_tensor * gu   = ggml_swiglu_split(ctx, gate, up);
-    struct ggml_tensor * mlp  = ggml_mul_mat(ctx, layer.mlp.down_proj_w, gu);
+    // Single fused gate+up projection (avoids register spill in mmvq dual-gate kernel)
+    struct ggml_tensor * gu;
+    if (layer.mlp.gate_up_proj_w) {
+        const int            inter = cw->intermediate_size;
+        struct ggml_tensor * gup   = ggml_mul_mat(ctx, layer.mlp.gate_up_proj_w, h2);
+        struct ggml_tensor * gate  = ggml_view_2d(ctx, gup, inter, TN, gup->nb[1], 0);
+        struct ggml_tensor * up    = ggml_view_2d(ctx, gup, inter, TN, gup->nb[1], (size_t) inter * sizeof(float));
+        if (TN > 1) {
+            gate = ggml_cont(ctx, gate);
+            up   = ggml_cont(ctx, up);
+        }
+        gu = ggml_swiglu_split(ctx, gate, up);
+    } else {
+        struct ggml_tensor * gate = ggml_mul_mat(ctx, layer.mlp.gate_proj_w, h2);
+        struct ggml_tensor * up   = ggml_mul_mat(ctx, layer.mlp.up_proj_w, h2);
+        gu                        = ggml_swiglu_split(ctx, gate, up);
+    }
+    struct ggml_tensor * mlp = ggml_mul_mat(ctx, layer.mlp.down_proj_w, gu);
 
     x = ggml_add(ctx, x, mlp);
     if (clamp_fp16) {
@@ -353,6 +389,217 @@ static bool code_predictor_graph_build(const CodePredictorWeights * cw,
     cp->ids_in = ids_in;
     cp->logits = logits;
     cp->N      = N;
+    return true;
+}
+
+// Build a single fused graph covering all n_acoustic steps (T=2 prefill
+// followed by 14 T=1 steps) with in-graph GPU top-k/top-p/multinomial
+// sampling. Executes the entire CodePredictor in one CUDA Graph launch.
+static bool code_predictor_fused_graph_build(const CodePredictorWeights * cw,
+                                             KVCache *                    kv,
+                                             ggml_backend_t               backend,
+                                             struct ggml_tensor *         talker_codec_embd,
+                                             struct ggml_tensor *         hidden_bridge,
+                                             int                          N,
+                                             bool                         use_flash_attn,
+                                             bool                         clamp_fp16,
+                                             CodePredFusedGraph *         cp) {
+    const int n_acoustic = cw->num_acoustic_codebooks;
+    const int n_layers   = cw->num_hidden_layers;
+    const int n_kv_pad   = kv->max_seq_len;
+
+    const int    max_nodes = n_acoustic * (48 * n_layers + 80) + 128;
+    const size_t bytes =
+        ggml_tensor_overhead() * (size_t) max_nodes + ggml_graph_overhead_custom((size_t) max_nodes, false);
+    struct ggml_init_params gp = { bytes, NULL, true };
+    cp->ctx                    = ggml_init(gp);
+    if (!cp->ctx) {
+        fprintf(stderr, "[CodePredictor] FATAL: fused graph ctx allocation failed\n");
+        return false;
+    }
+    struct ggml_context * gctx = cp->ctx;
+
+    struct ggml_tensor * c0_in     = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, N);
+    struct ggml_tensor * u_in      = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, N, n_acoustic);
+    struct ggml_tensor * params_in = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, 3, N);
+    struct ggml_tensor * codes_out = ggml_new_tensor_2d(gctx, GGML_TYPE_I32, N, n_acoustic);
+    ggml_set_name(c0_in, "cp_c0_in");
+    ggml_set_name(u_in, "cp_u_in");
+    ggml_set_name(params_in, "cp_params_in");
+    ggml_set_name(codes_out, "cp_codes_out");
+    ggml_set_input(c0_in);
+    ggml_set_input(u_in);
+    ggml_set_input(params_in);
+    ggml_set_input(codes_out);
+    ggml_set_output(codes_out);
+
+    std::vector<struct ggml_tensor *> pos_ins((size_t) n_acoustic, nullptr);
+    std::vector<struct ggml_tensor *> rows_ins((size_t) n_acoustic, nullptr);
+    std::vector<struct ggml_tensor *> mask_ins((size_t) n_acoustic, nullptr);
+
+    struct ggml_cgraph * gf      = ggml_new_graph_custom(gctx, max_nodes, false);
+    struct ggml_tensor * prev_cg = c0_in;
+
+    for (int g = 0; g < n_acoustic; g++) {
+        const int T      = (g == 0) ? 2 : 1;
+        const int n_past = (g == 0) ? 0 : g + 1;
+
+        struct ggml_tensor * pos_in  = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, T * N);
+        struct ggml_tensor * mask_in = ggml_new_tensor_4d(gctx, GGML_TYPE_F16, n_kv_pad, T, 1, N);
+        struct ggml_tensor * rows_in = ggml_new_tensor_3d(gctx, GGML_TYPE_I64, T, 1, N);
+        ggml_set_input(pos_in);
+        ggml_set_output(pos_in);
+        ggml_set_input(mask_in);
+        ggml_set_output(mask_in);
+        ggml_set_input(rows_in);
+        ggml_set_output(rows_in);
+        pos_ins[(size_t) g]  = pos_in;
+        rows_ins[(size_t) g] = rows_in;
+        mask_ins[(size_t) g] = mask_in;
+
+        struct ggml_tensor * embd_table = (g == 0) ? talker_codec_embd : cw->codec_embedding[(size_t) (g - 1)];
+        struct ggml_tensor * x_in       = ggml_get_rows(gctx, embd_table, prev_cg);
+        if (T == 2) {
+            struct ggml_tensor * bridge_cols =
+                ggml_view_2d(gctx, hidden_bridge, hidden_bridge->ne[0], N, hidden_bridge->nb[1], 0);
+            struct ggml_tensor * b3 = ggml_reshape_3d(gctx, bridge_cols, hidden_bridge->ne[0], 1, N);
+            struct ggml_tensor * e3 = ggml_reshape_3d(gctx, x_in, x_in->ne[0], 1, N);
+            x_in                    = ggml_concat(gctx, b3, e3, 1);
+            x_in                    = ggml_reshape_2d(gctx, x_in, x_in->ne[0], T * N);
+        }
+
+        struct ggml_tensor * h = x_in;
+        if (cw->mtp_proj_w) {
+            h = ggml_mul_mat(gctx, cw->mtp_proj_w, h);
+            if (cw->mtp_proj_b) {
+                h = ggml_add(gctx, h, cw->mtp_proj_b);
+            }
+        }
+
+        for (int l = 0; l < n_layers; l++) {
+            h = code_predictor_layer_forward(gctx, cw, cw->layers[(size_t) l], h, pos_in, mask_in, rows_in,
+                                             kv->k4[(size_t) l], kv->v4[(size_t) l], T, N, n_kv_pad, use_flash_attn,
+                                             clamp_fp16, gf);
+        }
+
+        struct ggml_tensor * h_final = ggml_rms_norm(gctx, h, cw->rms_norm_eps);
+        h_final                      = ggml_mul(gctx, h_final, cw->norm_w);
+        if (T > 1) {
+            h_final = ggml_cont(gctx, ggml_view_2d(gctx, h_final, h_final->ne[0], N, (size_t) T * h_final->nb[1],
+                                                   (size_t) (T - 1) * h_final->nb[1]));
+        }
+
+        struct ggml_tensor * logits_g = ggml_mul_mat(gctx, cw->lm_head[(size_t) g], h_final);
+        struct ggml_tensor * u_g =
+            ggml_view_1d(gctx, u_in, N, (size_t) g * (size_t) N * sizeof(float));
+        struct ggml_tensor * cg = ggml_sample_top_kp(gctx, logits_g, u_g, params_in);
+        struct ggml_tensor * dst_row =
+            ggml_view_1d(gctx, codes_out, N, (size_t) g * (size_t) N * sizeof(int32_t));
+        struct ggml_tensor * cpy_g = ggml_cpy(gctx, cg, dst_row);
+        ggml_build_forward_expand(gf, cpy_g);
+
+        prev_cg = cg;
+        (void) n_past;
+    }
+
+    cp->galloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+    if (!cp->galloc || !ggml_gallocr_alloc_graph(cp->galloc, gf)) {
+        fprintf(stderr, "[CodePredictor] FATAL: fused graph allocation failed\n");
+        code_predictor_fused_graph_free(cp);
+        return false;
+    }
+
+    // Bake static positions, kv_rows, and causal masks for all 15 steps once.
+    const ggml_fp16_t zero_f16    = ggml_fp32_to_fp16(0.0f);
+    const ggml_fp16_t neg_inf_f16 = ggml_fp32_to_fp16(-INFINITY);
+    for (int g = 0; g < n_acoustic; g++) {
+        const int T      = (g == 0) ? 2 : 1;
+        const int n_past = (g == 0) ? 0 : g + 1;
+
+        std::vector<int32_t> pos((size_t) T * (size_t) N);
+        std::vector<int64_t> rows((size_t) T * (size_t) N);
+        for (int n = 0; n < N; n++) {
+            for (int t = 0; t < T; t++) {
+                pos[(size_t) n * (size_t) T + (size_t) t]  = n_past + t;
+                rows[(size_t) n * (size_t) T + (size_t) t] = (int64_t) (n_past + t);
+            }
+        }
+        ggml_backend_tensor_set(pos_ins[(size_t) g], pos.data(), 0, pos.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(rows_ins[(size_t) g], rows.data(), 0, rows.size() * sizeof(int64_t));
+
+        std::vector<ggml_fp16_t> mask((size_t) n_kv_pad * (size_t) T * (size_t) N, neg_inf_f16);
+        for (int n = 0; n < N; n++) {
+            for (int q = 0; q < T; q++) {
+                const int q_pos = n_past + q;
+                for (int k = 0; k <= q_pos; k++) {
+                    mask[((size_t) n * (size_t) T + (size_t) q) * (size_t) n_kv_pad + (size_t) k] = zero_f16;
+                }
+            }
+        }
+        ggml_backend_tensor_set(mask_ins[(size_t) g], mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+    }
+
+    cp->gf         = gf;
+    cp->c0_in      = c0_in;
+    cp->u_in       = u_in;
+    cp->params_in  = params_in;
+    cp->codes_out  = codes_out;
+    cp->N          = N;
+    cp->n_acoustic = n_acoustic;
+    return true;
+}
+
+static bool code_predictor_fused_step(CodePredFusedGraph *  fused,
+                                      ggml_backend_t        backend,
+                                      const int32_t *       c0,
+                                      int                   N,
+                                      const float *         temperature,
+                                      const int *           top_k,
+                                      const float *         top_p,
+                                      const int64_t *       seed,
+                                      const int64_t *       subseq_base,
+                                      CodePredictorOutput * out) {
+    const int n_acoustic = fused->n_acoustic;
+    const int n_codes    = n_acoustic + 1;
+
+    static thread_local std::vector<float>   u_buf;
+    static thread_local std::vector<float>   params_buf;
+    static thread_local std::vector<int32_t> codes_tmp;
+
+    u_buf.resize((size_t) n_acoustic * (size_t) N);
+    params_buf.resize((size_t) 3 * (size_t) N);
+    codes_tmp.resize((size_t) n_acoustic * (size_t) N);
+
+    for (int i = 0; i < N; i++) {
+        params_buf[(size_t) i * 3 + 0] = temperature[i];
+        params_buf[(size_t) i * 3 + 1] = (float) top_k[i];
+        params_buf[(size_t) i * 3 + 2] = top_p[i];
+        for (int g = 0; g < n_acoustic; g++) {
+            float u = 0.0f;
+            philox_uniform_fill(seed[i], subseq_base[i] + 1 + g, 0u, &u, 1);
+            u_buf[(size_t) g * (size_t) N + (size_t) i] = u;
+        }
+    }
+
+    ggml_backend_tensor_set_async(backend, fused->c0_in, c0, 0, (size_t) N * sizeof(int32_t));
+    ggml_backend_tensor_set_async(backend, fused->u_in, u_buf.data(), 0, u_buf.size() * sizeof(float));
+    ggml_backend_tensor_set_async(backend, fused->params_in, params_buf.data(), 0, params_buf.size() * sizeof(float));
+
+    if (ggml_backend_graph_compute(backend, fused->gf) != GGML_STATUS_SUCCESS) {
+        fprintf(stderr, "[CodePredictor] FATAL: fused graph compute failed\n");
+        return false;
+    }
+
+    ggml_backend_tensor_get(fused->codes_out, codes_tmp.data(), 0, codes_tmp.size() * sizeof(int32_t));
+
+    out->codes.assign((size_t) N * (size_t) n_codes, 0);
+    for (int i = 0; i < N; i++) {
+        out->codes[(size_t) i * (size_t) n_codes] = c0[i];
+        for (int g = 0; g < n_acoustic; g++) {
+            out->codes[(size_t) i * (size_t) n_codes + (size_t) (g + 1)] =
+                codes_tmp[(size_t) g * (size_t) N + (size_t) i];
+        }
+    }
     return true;
 }
 

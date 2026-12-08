@@ -45,6 +45,7 @@
 #include "talker-decode-graph.h"
 #include "talker-weights.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -143,10 +144,27 @@ static struct ggml_tensor * talker_layer_forward(struct ggml_context * ctx,
     struct ggml_tensor * h = ggml_rms_norm(ctx, x, eps);
     h                      = ggml_mul(ctx, h, layer.input_norm_w);
 
-    // Q/K/V projections
-    struct ggml_tensor * q = ggml_mul_mat(ctx, layer.attn.q_proj_w, h);  // [n_q_heads*hd, T]
-    struct ggml_tensor * k = ggml_mul_mat(ctx, layer.attn.k_proj_w, h);  // [n_kv*hd, T]
-    struct ggml_tensor * v = ggml_mul_mat(ctx, layer.attn.v_proj_w, h);  // [n_kv*hd, T]
+    // Q/K/V projections (fused single GEMV when qkv_proj_w is present)
+    struct ggml_tensor * q;
+    struct ggml_tensor * k;
+    struct ggml_tensor * v;
+    if (layer.attn.qkv_proj_w) {
+        const int            q_dim  = n_q_heads * hd;
+        const int            kv_dim = n_kv * hd;
+        struct ggml_tensor * qkv    = ggml_mul_mat(ctx, layer.attn.qkv_proj_w, h);
+        q                           = ggml_view_2d(ctx, qkv, q_dim, T, qkv->nb[1], 0);
+        k                           = ggml_view_2d(ctx, qkv, kv_dim, T, qkv->nb[1], (size_t) q_dim * sizeof(float));
+        v                           = ggml_view_2d(ctx, qkv, kv_dim, T, qkv->nb[1], (size_t) (q_dim + kv_dim) * sizeof(float));
+        if (T > 1) {
+            q = ggml_cont(ctx, q);
+            k = ggml_cont(ctx, k);
+            v = ggml_cont(ctx, v);
+        }
+    } else {
+        q = ggml_mul_mat(ctx, layer.attn.q_proj_w, h);  // [n_q_heads*hd, T]
+        k = ggml_mul_mat(ctx, layer.attn.k_proj_w, h);  // [n_kv*hd, T]
+        v = ggml_mul_mat(ctx, layer.attn.v_proj_w, h);  // [n_kv*hd, T]
+    }
 
     q = ggml_reshape_3d(ctx, q, hd, n_q_heads, T);                       // [hd, n_q_heads, T]
     k = ggml_reshape_3d(ctx, k, hd, n_kv, T);
@@ -238,12 +256,24 @@ static struct ggml_tensor * talker_layer_forward(struct ggml_context * ctx,
     struct ggml_tensor * h2 = ggml_rms_norm(ctx, x, eps);
     h2                      = ggml_mul(ctx, h2, layer.post_attn_norm_w);
 
-    // gate and up mul_mats adjacent to the GLU node: the CUDA backend
-    // fuses the three into one kernel (ggml_cuda_should_fuse_mul_mat).
-    struct ggml_tensor * gate = ggml_mul_mat(ctx, layer.mlp.gate_proj_w, h2);
-    struct ggml_tensor * up   = ggml_mul_mat(ctx, layer.mlp.up_proj_w, h2);
-    struct ggml_tensor * gu   = ggml_swiglu_split(ctx, gate, up);
-    struct ggml_tensor * mlp  = ggml_mul_mat(ctx, layer.mlp.down_proj_w, gu);
+    // Single fused gate+up projection (avoids register spill in mmvq dual-gate kernel)
+    struct ggml_tensor * gu;
+    if (layer.mlp.gate_up_proj_w) {
+        const int            inter = tw->intermediate_size;
+        struct ggml_tensor * gup   = ggml_mul_mat(ctx, layer.mlp.gate_up_proj_w, h2);
+        struct ggml_tensor * gate  = ggml_view_2d(ctx, gup, inter, T, gup->nb[1], 0);
+        struct ggml_tensor * up    = ggml_view_2d(ctx, gup, inter, T, gup->nb[1], (size_t) inter * sizeof(float));
+        if (T > 1) {
+            gate = ggml_cont(ctx, gate);
+            up   = ggml_cont(ctx, up);
+        }
+        gu = ggml_swiglu_split(ctx, gate, up);
+    } else {
+        struct ggml_tensor * gate = ggml_mul_mat(ctx, layer.mlp.gate_proj_w, h2);
+        struct ggml_tensor * up   = ggml_mul_mat(ctx, layer.mlp.up_proj_w, h2);
+        gu                        = ggml_swiglu_split(ctx, gate, up);
+    }
+    struct ggml_tensor * mlp = ggml_mul_mat(ctx, layer.mlp.down_proj_w, gu);
 
     x = ggml_add(ctx, x, mlp);
     if (clamp_fp16) {
@@ -517,10 +547,27 @@ static struct ggml_tensor * talker_layer_forward_batch(struct ggml_context * ctx
     struct ggml_tensor * h = ggml_rms_norm(ctx, x, eps);
     h                      = ggml_mul(ctx, h, layer.input_norm_w);
 
-    // Q/K/V projections, batched over the N columns
-    struct ggml_tensor * q = ggml_mul_mat(ctx, layer.attn.q_proj_w, h);  // [n_q_heads*hd, N]
-    struct ggml_tensor * k = ggml_mul_mat(ctx, layer.attn.k_proj_w, h);  // [n_kv*hd, N]
-    struct ggml_tensor * v = ggml_mul_mat(ctx, layer.attn.v_proj_w, h);  // [n_kv*hd, N]
+    // Q/K/V projections, batched over the N columns (fused single GEMV when qkv_proj_w is present)
+    struct ggml_tensor * q;
+    struct ggml_tensor * k;
+    struct ggml_tensor * v;
+    if (layer.attn.qkv_proj_w) {
+        const int            q_dim  = n_q_heads * hd;
+        const int            kv_dim = n_kv * hd;
+        struct ggml_tensor * qkv    = ggml_mul_mat(ctx, layer.attn.qkv_proj_w, h);
+        q                           = ggml_view_2d(ctx, qkv, q_dim, N, qkv->nb[1], 0);
+        k                           = ggml_view_2d(ctx, qkv, kv_dim, N, qkv->nb[1], (size_t) q_dim * sizeof(float));
+        v                           = ggml_view_2d(ctx, qkv, kv_dim, N, qkv->nb[1], (size_t) (q_dim + kv_dim) * sizeof(float));
+        if (N > 1) {
+            q = ggml_cont(ctx, q);
+            k = ggml_cont(ctx, k);
+            v = ggml_cont(ctx, v);
+        }
+    } else {
+        q = ggml_mul_mat(ctx, layer.attn.q_proj_w, h);  // [n_q_heads*hd, N]
+        k = ggml_mul_mat(ctx, layer.attn.k_proj_w, h);  // [n_kv*hd, N]
+        v = ggml_mul_mat(ctx, layer.attn.v_proj_w, h);  // [n_kv*hd, N]
+    }
 
     q = ggml_reshape_3d(ctx, q, hd, n_q_heads, N);                       // [hd, n_q_heads, N]
     k = ggml_reshape_3d(ctx, k, hd, n_kv, N);
@@ -599,12 +646,24 @@ static struct ggml_tensor * talker_layer_forward_batch(struct ggml_context * ctx
     struct ggml_tensor * h2 = ggml_rms_norm(ctx, x, eps);
     h2                      = ggml_mul(ctx, h2, layer.post_attn_norm_w);
 
-    // gate and up mul_mats adjacent to the GLU node: the CUDA backend
-    // fuses the three into one kernel (ggml_cuda_should_fuse_mul_mat).
-    struct ggml_tensor * gate = ggml_mul_mat(ctx, layer.mlp.gate_proj_w, h2);
-    struct ggml_tensor * up   = ggml_mul_mat(ctx, layer.mlp.up_proj_w, h2);
-    struct ggml_tensor * gu   = ggml_swiglu_split(ctx, gate, up);
-    struct ggml_tensor * mlp  = ggml_mul_mat(ctx, layer.mlp.down_proj_w, gu);
+    // Single fused gate+up projection (avoids register spill in mmvq dual-gate kernel)
+    struct ggml_tensor * gu;
+    if (layer.mlp.gate_up_proj_w) {
+        const int            inter = tw->intermediate_size;
+        struct ggml_tensor * gup   = ggml_mul_mat(ctx, layer.mlp.gate_up_proj_w, h2);
+        struct ggml_tensor * gate  = ggml_view_2d(ctx, gup, inter, N, gup->nb[1], 0);
+        struct ggml_tensor * up    = ggml_view_2d(ctx, gup, inter, N, gup->nb[1], (size_t) inter * sizeof(float));
+        if (N > 1) {
+            gate = ggml_cont(ctx, gate);
+            up   = ggml_cont(ctx, up);
+        }
+        gu = ggml_swiglu_split(ctx, gate, up);
+    } else {
+        struct ggml_tensor * gate = ggml_mul_mat(ctx, layer.mlp.gate_proj_w, h2);
+        struct ggml_tensor * up   = ggml_mul_mat(ctx, layer.mlp.up_proj_w, h2);
+        gu                        = ggml_swiglu_split(ctx, gate, up);
+    }
+    struct ggml_tensor * mlp = ggml_mul_mat(ctx, layer.mlp.down_proj_w, gu);
 
     x = ggml_add(ctx, x, mlp);
     if (clamp_fp16) {
@@ -702,13 +761,13 @@ static bool talker_decode_graph_build(const TalkerWeights *        tw,
         return false;
     }
 
-    tg->gf      = gf;
-    tg->ids_in  = ids_in;
-    tg->overlay = overlay;
-    tg->pos_in  = pos_in;
-    tg->rows_in = rows_in;
-    tg->mask_in = mask_in;
-    tg->logits  = logits;
+    tg->gf       = gf;
+    tg->ids_in   = ids_in;
+    tg->overlay  = overlay;
+    tg->pos_in   = pos_in;
+    tg->rows_in  = rows_in;
+    tg->mask_in  = mask_in;
+    tg->logits   = logits;
     tg->mask.resize((size_t) n_kv_pad * (size_t) N);
     tg->pos_data.resize((size_t) N);
     tg->rows_data.resize((size_t) N);
@@ -765,15 +824,17 @@ static bool talker_forward_decode(const TalkerWeights *            tw,
         return false;
     }
 
-    ggml_backend_tensor_set(tg->ids_in, frame_ids, 0, (size_t) (1 + n_acoustic) * (size_t) N * sizeof(int32_t));
-    ggml_backend_tensor_set(tg->overlay, overlays, 0, (size_t) tw->hidden_size * (size_t) N * sizeof(float));
+    ggml_backend_tensor_set_async(backend, tg->ids_in, frame_ids, 0,
+                                  (size_t) (1 + n_acoustic) * (size_t) N * sizeof(int32_t));
+    ggml_backend_tensor_set_async(backend, tg->overlay, overlays, 0,
+                                  (size_t) tw->hidden_size * (size_t) N * sizeof(float));
 
     for (int i = 0; i < N; i++) {
         tg->pos_data[(size_t) i]  = kv->cur_len[(size_t) i];
         tg->rows_data[(size_t) i] = (int64_t) kv->cur_len[(size_t) i];
     }
-    ggml_backend_tensor_set(tg->pos_in, tg->pos_data.data(), 0, (size_t) N * sizeof(int32_t));
-    ggml_backend_tensor_set(tg->rows_in, tg->rows_data.data(), 0, (size_t) N * sizeof(int64_t));
+    ggml_backend_tensor_set_async(backend, tg->pos_in, tg->pos_data.data(), 0, (size_t) N * sizeof(int32_t));
+    ggml_backend_tensor_set_async(backend, tg->rows_in, tg->rows_data.data(), 0, (size_t) N * sizeof(int64_t));
 
     // Causal masks: for slot i keys [0, cur_len[i]] carry 0, the rest
     // of the padded window neg inf.
@@ -787,7 +848,7 @@ static bool talker_forward_decode(const TalkerWeights *            tw,
                 mask[(size_t) i * (size_t) n_kv_pad + (size_t) j] = j <= n_past ? zero : neg_inf;
             }
         }
-        ggml_backend_tensor_set(tg->mask_in, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set_async(backend, tg->mask_in, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
     }
 
     if (ggml_backend_graph_compute(backend, tg->gf) != GGML_STATUS_SUCCESS) {

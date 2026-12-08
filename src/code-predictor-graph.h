@@ -18,6 +18,21 @@ struct CodePredGraph {
     int                   N      = 0;        // batch width this build covers
 };
 
+// Single fused graph covering all acoustic codebooks (prefill + 14 steps)
+// with GPU-side top-k/top-p/multinomial sampling so the entire CodePredictor
+// executes as one CUDA Graph launch with zero intermediate CPU<->GPU sync.
+struct CodePredFusedGraph {
+    struct ggml_context * ctx       = nullptr;
+    struct ggml_cgraph *  gf        = nullptr;
+    ggml_gallocr_t        galloc    = nullptr;
+    struct ggml_tensor *  c0_in     = nullptr;  // [N] i32
+    struct ggml_tensor *  u_in      = nullptr;  // [N, n_acoustic] f32
+    struct ggml_tensor *  params_in = nullptr;  // [3, N] f32 {temp, top_k, top_p}
+    struct ggml_tensor *  codes_out = nullptr;  // [N, n_acoustic] i32
+    int                   N         = 0;
+    int                   n_acoustic = 0;
+};
+
 static void code_predictor_graph_free(CodePredGraph * cp) {
     if (cp->galloc) {
         ggml_gallocr_free(cp->galloc);
@@ -31,4 +46,22 @@ static void code_predictor_graph_free(CodePredGraph * cp) {
     cp->ids_in = nullptr;
     cp->logits = nullptr;
     cp->N      = 0;
+}
+
+static void code_predictor_fused_graph_free(CodePredFusedGraph * cp) {
+    if (cp->galloc) {
+        ggml_gallocr_free(cp->galloc);
+        cp->galloc = nullptr;
+    }
+    if (cp->ctx) {
+        ggml_free(cp->ctx);
+        cp->ctx = nullptr;
+    }
+    cp->gf         = nullptr;
+    cp->c0_in      = nullptr;
+    cp->u_in       = nullptr;
+    cp->params_in  = nullptr;
+    cp->codes_out  = nullptr;
+    cp->N          = 0;
+    cp->n_acoustic = 0;
 }

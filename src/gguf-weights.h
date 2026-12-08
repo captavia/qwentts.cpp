@@ -212,6 +212,92 @@ static struct ggml_tensor * gf_try_load_tensor(WeightCtx * wctx, const GGUFModel
     return gf_load_tensor(wctx, gf, name);
 }
 
+// Concatenate Q, K, V 2D weight matrices along rows (ne[1]) into a single
+// contiguous tensor [ne0, ne1_q + ne1_k + ne1_v] when all three share the same
+// ggml_type and ne[0]. Zero extra VRAM: caller skips loading separate Q/K/V.
+static struct ggml_tensor * gf_try_load_fused_qkv(WeightCtx *         wctx,
+                                                  const GGUFModel &   gf,
+                                                  const std::string & q_name,
+                                                  const std::string & k_name,
+                                                  const std::string & v_name,
+                                                  const std::string & fused_name) {
+    int64_t qi = gguf_find_tensor(gf.gguf, q_name.c_str());
+    int64_t ki = gguf_find_tensor(gf.gguf, k_name.c_str());
+    int64_t vi = gguf_find_tensor(gf.gguf, v_name.c_str());
+    if (qi < 0 || ki < 0 || vi < 0) {
+        return nullptr;
+    }
+    struct ggml_tensor * qs = ggml_get_tensor(gf.meta, q_name.c_str());
+    struct ggml_tensor * ks = ggml_get_tensor(gf.meta, k_name.c_str());
+    struct ggml_tensor * vs = ggml_get_tensor(gf.meta, v_name.c_str());
+    if (!qs || !ks || !vs) {
+        return nullptr;
+    }
+    if (ggml_n_dims(qs) != 2 || ggml_n_dims(ks) != 2 || ggml_n_dims(vs) != 2) {
+        return nullptr;
+    }
+    if (qs->type != ks->type || qs->type != vs->type || qs->ne[0] != ks->ne[0] || qs->ne[0] != vs->ne[0]) {
+        return nullptr;
+    }
+
+    struct ggml_tensor * fused =
+        ggml_new_tensor_2d(wctx->ctx, qs->type, qs->ne[0], qs->ne[1] + ks->ne[1] + vs->ne[1]);
+    ggml_set_name(fused, fused_name.c_str());
+
+    const size_t q_bytes = ggml_nbytes(qs);
+    const size_t k_bytes = ggml_nbytes(ks);
+    const size_t v_bytes = ggml_nbytes(vs);
+
+    const void * q_data = gf.mapping + gf.data_offset + gguf_get_tensor_offset(gf.gguf, qi);
+    const void * k_data = gf.mapping + gf.data_offset + gguf_get_tensor_offset(gf.gguf, ki);
+    const void * v_data = gf.mapping + gf.data_offset + gguf_get_tensor_offset(gf.gguf, vi);
+
+    wctx->pending.push_back({ fused, q_data, q_bytes, 0 });
+    wctx->pending.push_back({ fused, k_data, k_bytes, q_bytes });
+    wctx->pending.push_back({ fused, v_data, v_bytes, q_bytes + k_bytes });
+    return fused;
+}
+
+// Concatenate two 2D weight matrices along rows (ne[1]) into a single
+// contiguous tensor [ne0, ne1_a + ne1_b] (e.g., gate_proj + up_proj).
+static struct ggml_tensor * gf_try_load_fused_pair(WeightCtx *         wctx,
+                                                   const GGUFModel &   gf,
+                                                   const std::string & a_name,
+                                                   const std::string & b_name,
+                                                   const std::string & fused_name) {
+    int64_t ai = gguf_find_tensor(gf.gguf, a_name.c_str());
+    int64_t bi = gguf_find_tensor(gf.gguf, b_name.c_str());
+    if (ai < 0 || bi < 0) {
+        return nullptr;
+    }
+    struct ggml_tensor * as = ggml_get_tensor(gf.meta, a_name.c_str());
+    struct ggml_tensor * bs = ggml_get_tensor(gf.meta, b_name.c_str());
+    if (!as || !bs || ggml_n_dims(as) != 2 || ggml_n_dims(bs) != 2) {
+        return nullptr;
+    }
+    if (as->type != bs->type || as->ne[0] != bs->ne[0]) {
+        return nullptr;
+    }
+    // Q8_0 has low register pressure and runs faster through ggml's native
+    // fused gate+up+swiglu mmvq kernel; K-quants (Q4_K, etc.) spill in the
+    // dual-gate kernel and run ~1.8x faster as a single fused gate_up GEMV.
+    if (as->type == GGML_TYPE_Q8_0) {
+        return nullptr;
+    }
+
+    struct ggml_tensor * fused = ggml_new_tensor_2d(wctx->ctx, as->type, as->ne[0], as->ne[1] + bs->ne[1]);
+    ggml_set_name(fused, fused_name.c_str());
+
+    const size_t a_bytes = ggml_nbytes(as);
+    const size_t b_bytes = ggml_nbytes(bs);
+    const void * a_data  = gf.mapping + gf.data_offset + gguf_get_tensor_offset(gf.gguf, ai);
+    const void * b_data  = gf.mapping + gf.data_offset + gguf_get_tensor_offset(gf.gguf, bi);
+
+    wctx->pending.push_back({ fused, a_data, a_bytes, 0 });
+    wctx->pending.push_back({ fused, b_data, b_bytes, a_bytes });
+    return fused;
+}
+
 // Load tensor, converting to F32 at load time (eliminates runtime cast nodes).
 // Best for small tensors: norms [H], QK-norms [D], scale_shift_table [H,6], biases.
 static struct ggml_tensor * gf_load_tensor_f32(WeightCtx * wctx, const GGUFModel & gf, const std::string & name) {

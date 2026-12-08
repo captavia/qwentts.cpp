@@ -128,12 +128,21 @@ static bool code_predictor_weights_load(CodePredictorWeights * cw, const GGUFMod
         snprintf(name, sizeof(name), "code_pred.blk.%d.ffn_norm.weight", l);
         layer.post_attn_norm_w = gf_load_tensor(&wctx, gf, name);
 
-        snprintf(name, sizeof(name), "code_pred.blk.%d.attn_q.weight", l);
-        layer.attn.q_proj_w = gf_load_tensor(&wctx, gf, name);
-        snprintf(name, sizeof(name), "code_pred.blk.%d.attn_k.weight", l);
-        layer.attn.k_proj_w = gf_load_tensor(&wctx, gf, name);
-        snprintf(name, sizeof(name), "code_pred.blk.%d.attn_v.weight", l);
-        layer.attn.v_proj_w = gf_load_tensor(&wctx, gf, name);
+        char q_name[160], k_name[160], v_name[160], qkv_name[160];
+        snprintf(q_name, sizeof(q_name), "code_pred.blk.%d.attn_q.weight", l);
+        snprintf(k_name, sizeof(k_name), "code_pred.blk.%d.attn_k.weight", l);
+        snprintf(v_name, sizeof(v_name), "code_pred.blk.%d.attn_v.weight", l);
+        snprintf(qkv_name, sizeof(qkv_name), "code_pred.blk.%d.attn_qkv.weight", l);
+        layer.attn.qkv_proj_w = gf_try_load_fused_qkv(&wctx, gf, q_name, k_name, v_name, qkv_name);
+        if (layer.attn.qkv_proj_w) {
+            layer.attn.q_proj_w = nullptr;
+            layer.attn.k_proj_w = nullptr;
+            layer.attn.v_proj_w = nullptr;
+        } else {
+            layer.attn.q_proj_w = gf_load_tensor(&wctx, gf, q_name);
+            layer.attn.k_proj_w = gf_load_tensor(&wctx, gf, k_name);
+            layer.attn.v_proj_w = gf_load_tensor(&wctx, gf, v_name);
+        }
         snprintf(name, sizeof(name), "code_pred.blk.%d.attn_output.weight", l);
         layer.attn.o_proj_w = gf_load_tensor(&wctx, gf, name);
 
@@ -142,10 +151,18 @@ static bool code_predictor_weights_load(CodePredictorWeights * cw, const GGUFMod
         snprintf(name, sizeof(name), "code_pred.blk.%d.attn_k_norm.weight", l);
         layer.attn.k_norm_w = gf_load_tensor(&wctx, gf, name);
 
-        snprintf(name, sizeof(name), "code_pred.blk.%d.ffn_gate.weight", l);
-        layer.mlp.gate_proj_w = gf_load_tensor(&wctx, gf, name);
-        snprintf(name, sizeof(name), "code_pred.blk.%d.ffn_up.weight", l);
-        layer.mlp.up_proj_w = gf_load_tensor(&wctx, gf, name);
+        char gate_name[160], up_name[160], gu_name[160];
+        snprintf(gate_name, sizeof(gate_name), "code_pred.blk.%d.ffn_gate.weight", l);
+        snprintf(up_name, sizeof(up_name), "code_pred.blk.%d.ffn_up.weight", l);
+        snprintf(gu_name, sizeof(gu_name), "code_pred.blk.%d.ffn_gate_up.weight", l);
+        layer.mlp.gate_up_proj_w = gf_try_load_fused_pair(&wctx, gf, gate_name, up_name, gu_name);
+        if (layer.mlp.gate_up_proj_w) {
+            layer.mlp.gate_proj_w = nullptr;
+            layer.mlp.up_proj_w   = nullptr;
+        } else {
+            layer.mlp.gate_proj_w = gf_load_tensor(&wctx, gf, gate_name);
+            layer.mlp.up_proj_w   = gf_load_tensor(&wctx, gf, up_name);
+        }
         snprintf(name, sizeof(name), "code_pred.blk.%d.ffn_down.weight", l);
         layer.mlp.down_proj_w = gf_load_tensor(&wctx, gf, name);
     }

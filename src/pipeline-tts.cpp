@@ -114,7 +114,17 @@ static bool pipeline_tts_cp_graphs_ensure(PipelineTTS * pt, int N) {
         pt->cp_graphs.resize((size_t) N);
     }
     CodePredGraphSet & s = pt->cp_graphs[(size_t) (N - 1)];
-    if (s.prefill.ctx) {
+    if (s.fused.ctx || s.prefill.ctx) {
+        return true;
+    }
+    const bool is_cuda = pt->backend && strncmp(ggml_backend_name(pt->backend), "CUDA", 4) == 0;
+    const bool disable_fused = std::getenv("QWEN_DISABLE_FUSED_CP") != nullptr;
+    if (is_cuda && !disable_fused) {
+        if (!code_predictor_fused_graph_build(&pt->code_predictor, &pt->code_predictor_kv, pt->backend,
+                                              pt->talker.codec_embedding, pt->hidden_bridge, N, pt->use_flash_attn,
+                                              pt->clamp_fp16, &s.fused)) {
+            return false;
+        }
         return true;
     }
     if (!code_predictor_graph_build(&pt->code_predictor, &pt->code_predictor_kv, pt->backend,
@@ -251,8 +261,12 @@ bool pipeline_tts_load(PipelineTTS * pt,
     // to 4096 positions (the longest ICL prompt observed is ~250 +
     // max_new_tokens ~ 1500, so 4096 has 60% headroom). Predictor holds
     // one frame of 16 sub-steps per slot.
+    // Use F16 KV cache when FlashAttention is active to avoid per-layer
+    // F32->F16 conversion kernels on every decode step and halve KV VRAM.
+    const ggml_type kv_dtype = pt->use_flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
     if (!kv_cache_init(&pt->talker_kv, pt->talker.num_hidden_layers, pt->talker.num_key_value_heads,
-                       pt->talker.head_dim, 4096, pt->max_batch, pt->backend)) {
+                       pt->talker.head_dim, 4096, pt->max_batch, pt->backend, kv_dtype)) {
         ggml_backend_sched_free(pt->sched);
         pt->sched = NULL;
         pipeline_codec_free(&pt->codec);
@@ -263,7 +277,7 @@ bool pipeline_tts_load(PipelineTTS * pt,
     }
     if (!kv_cache_init(&pt->code_predictor_kv, pt->code_predictor.num_hidden_layers,
                        pt->code_predictor.num_key_value_heads, pt->code_predictor.head_dim, pt->num_code_groups,
-                       pt->max_batch, pt->backend)) {
+                       pt->max_batch, pt->backend, kv_dtype)) {
         kv_cache_free(&pt->talker_kv);
         ggml_backend_sched_free(pt->sched);
         pt->sched = NULL;
@@ -320,6 +334,7 @@ bool pipeline_tts_load(PipelineTTS * pt,
                      pipeline_tts_cp_graphs_ensure(pt, 1);
     if (!graphs_ok) {
         for (size_t n = 0; n < pt->cp_graphs.size(); n++) {
+            code_predictor_fused_graph_free(&pt->cp_graphs[n].fused);
             code_predictor_graph_free(&pt->cp_graphs[n].prefill);
             for (size_t g = 0; g < pt->cp_graphs[n].steps.size(); g++) {
                 code_predictor_graph_free(&pt->cp_graphs[n].steps[g]);
@@ -355,6 +370,7 @@ bool pipeline_tts_load(PipelineTTS * pt,
 
 void pipeline_tts_free(PipelineTTS * pt) {
     for (size_t n = 0; n < pt->cp_graphs.size(); n++) {
+        code_predictor_fused_graph_free(&pt->cp_graphs[n].fused);
         code_predictor_graph_free(&pt->cp_graphs[n].prefill);
         for (size_t g = 0; g < pt->cp_graphs[n].steps.size(); g++) {
             code_predictor_graph_free(&pt->cp_graphs[n].steps[g]);
@@ -1239,9 +1255,16 @@ void tts_engine_step(TtsEngine * e, std::vector<TtsJob *> * retired) {
                 }
             }
             Timer t_pred;
-            if (!code_predictor_step(&pt->code_predictor, pt->backend, &gs.prefill, gs.steps.data(), c0s.data(), N,
-                                     temps.data(), top_ks.data(), top_ps.data(), seeds.data(), subseqs.data(), cp_dump,
-                                     &cp)) {
+            bool  pred_ok = false;
+            if (gs.fused.ctx && !cp_dump) {
+                pred_ok = code_predictor_fused_step(&gs.fused, pt->backend, c0s.data(), N, temps.data(), top_ks.data(),
+                                                    top_ps.data(), seeds.data(), subseqs.data(), &cp);
+            } else {
+                pred_ok = code_predictor_step(&pt->code_predictor, pt->backend, &gs.prefill, gs.steps.data(),
+                                              c0s.data(), N, temps.data(), top_ks.data(), top_ps.data(), seeds.data(),
+                                              subseqs.data(), cp_dump, &cp);
+            }
+            if (!pred_ok) {
                 for (TtsSlot & s : e->slots) {
                     s.finished   = true;
                     s.fin_status = QT_STATUS_GENERATE_FAILED;

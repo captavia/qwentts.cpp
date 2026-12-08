@@ -95,6 +95,7 @@ struct PromptCache {
 struct CodePredGraphSet {
     CodePredGraph              prefill;
     std::vector<CodePredGraph> steps;
+    CodePredFusedGraph         fused;
 };
 
 struct PipelineTTS {

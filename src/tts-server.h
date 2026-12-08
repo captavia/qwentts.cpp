@@ -33,9 +33,11 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -523,6 +525,26 @@ static void tts_handle_health(const httplib::Request &, httplib::Response & res)
     res.set_content("{\"status\":\"ok\"}", "application/json");
 }
 
+static void tts_handle_panel(const httplib::Request &, httplib::Response & res) {
+    static const char * candidates[] = {
+        "panel.html",
+        "../panel.html",
+        "/data/qwen-tts/panel.html",
+    };
+    for (const char * path : candidates) {
+        std::ifstream ifs(path, std::ios::binary);
+        if (ifs.is_open()) {
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            res.set_header("Cache-Control", "no-cache");
+            res.set_content(oss.str(), "text/html; charset=utf-8");
+            return;
+        }
+    }
+    res.status = 404;
+    res.set_content("{\"error\":{\"message\":\"panel.html not found\"}}", "application/json");
+}
+
 static int tts_server_run(const tts_backend & be, const server_config & cfg) {
     httplib::Server svr;
     g_svr = &svr;
@@ -560,9 +582,11 @@ static int tts_server_run(const tts_backend & be, const server_config & cfg) {
     });
     svr.Options("/.*", [](const httplib::Request &, httplib::Response & res) {
         res.set_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-        res.set_header("Access-Control-Allow-Headers", "Content-Type");
+        res.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization");
     });
 
+    svr.Get("/", tts_handle_panel);
+    svr.Get("/index.html", tts_handle_panel);
     svr.Post("/v1/audio/speech",
              [&be](const httplib::Request & req, httplib::Response & res) { tts_handle_speech(be, req, res); });
     svr.Get("/v1/models",

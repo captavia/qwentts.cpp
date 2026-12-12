@@ -94,7 +94,11 @@ jobs:
         run: sccache --show-stats
 
       - name: Run C ABI smoke test
-        run: ./build/test-abi-c
+        run: |
+          mkdir -p /tmp/cuda-stub
+          ln -sf /usr/local/cuda-12.6/targets/x86_64-linux/lib/stubs/libcuda.so /tmp/cuda-stub/libcuda.so.1
+          LD_LIBRARY_PATH="/tmp/cuda-stub:/usr/local/cuda-12.6/targets/x86_64-linux/lib:${LD_LIBRARY_PATH:-}" ./build/test-abi-c
+          rm -rf /tmp/cuda-stub
 
       - name: Package Linux/WSL2 CUDA bundle
         run: |
@@ -190,7 +194,17 @@ jobs:
 
       - name: Run C ABI smoke test
         shell: pwsh
-        run: .\build\test-abi-c.exe
+        run: |
+          if (!(Test-Path .\build\test-abi-c.exe)) {
+            Write-Error "test-abi-c.exe was not produced"
+            exit 1
+          }
+          if (Test-Path "$env:SystemRoot\System32\nvcuda.dll") {
+            $env:PATH = "$(Join-Path $env:CUDA_PATH 'bin');$env:PATH"
+            .\build\test-abi-c.exe
+          } else {
+            Write-Host "Skipping runtime execution of test-abi-c.exe on GPU-less runner (nvcuda.dll not present; C99 compile+link ABI check passed)."
+          }
 
       - name: Package Windows CUDA bundle
         shell: pwsh

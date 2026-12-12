@@ -1,0 +1,216 @@
+name: Build CUDA Releases
+
+on:
+  push:
+    branches:
+      - local-opt-v1
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - local-opt-v1
+  workflow_dispatch:
+    inputs:
+      cuda_architectures:
+        description: "CUDA architectures (e.g. 89 for RTX 4070 only, or 75-real;80-real;86-real;89-real;89-virtual for RTX 20/30/40/50)"
+        required: false
+        default: "75-real;80-real;86-real;89-real;89-virtual"
+        type: string
+      cuda_version:
+        description: "CUDA Toolkit version for Windows build"
+        required: false
+        default: "12.6.3"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-linux-cuda:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Ninja and CUDA 12.6 Toolkit
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build wget gnupg
+          wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-12-6 \
+            cuda-cudart-dev-12-6 \
+            libcublas-dev-12-6 \
+            cuda-cccl-12-6 \
+            cuda-driver-dev-12-6
+
+      - name: Configure CMake
+        shell: bash
+        run: |
+          ARCHS="${{ inputs.cuda_architectures }}"
+          if [ -z "$ARCHS" ]; then
+            ARCHS="75-real;80-real;86-real;89-real;89-virtual"
+          fi
+          echo "Using CMAKE_CUDA_ARCHITECTURES=$ARCHS"
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_CUDA=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_AVX2=ON \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.6/bin/nvcc \
+            -DCMAKE_CUDA_ARCHITECTURES="$ARCHS" \
+            -DCMAKE_BUILD_RPATH='$ORIGIN'
+
+      - name: Build targets
+        run: cmake --build build --target tts-server qwen-tts qwen-codec quantize test-abi-c -j "$(nproc)"
+
+      - name: Run C ABI smoke test
+        run: ./build/test-abi-c
+
+      - name: Package Linux/WSL2 CUDA bundle
+        run: |
+          PKG_DIR="dist/qwentts-linux-x64-cuda"
+          mkdir -p "$PKG_DIR"
+          cp build/tts-server build/qwen-tts build/qwen-codec build/quantize "$PKG_DIR/"
+          cp -a build/libggml*.so* "$PKG_DIR/"
+          for libdir in /usr/local/cuda-12.6/targets/x86_64-linux/lib /usr/lib/x86_64-linux-gnu; do
+            for pat in "libcudart.so.12*" "libcublas.so.12*" "libcublasLt.so.12*"; do
+              compgen -G "$libdir/$pat" > /dev/null && cp -a "$libdir"/$pat "$PKG_DIR/" || true
+            done
+          done
+          cp panel.html README.md "$PKG_DIR/"
+          cat <<'EOF' > "$PKG_DIR/start-server.sh"
+          #!/usr/bin/env bash
+          set -euo pipefail
+          cd "$(dirname "$0")"
+          if [ $# -lt 2 ]; then
+            echo "Usage: $0 <talker-model.gguf> <codec-tokenizer.gguf> [extra tts-server args...]"
+            echo "Example: $0 ./models/qwen-talker-0.6b-base-Q8_0.gguf ./models/qwen-tokenizer-12hz-Q8_0.gguf"
+            exit 1
+          fi
+          MODEL="$1"
+          CODEC="$2"
+          shift 2
+          exec ./tts-server --model "$MODEL" --codec "$CODEC" --host 0.0.0.0 --port 8080 "$@"
+          EOF
+          chmod +x "$PKG_DIR/start-server.sh"
+          tar -czf qwentts-linux-x64-cuda.tar.gz -C dist qwentts-linux-x64-cuda
+          ls -lh qwentts-linux-x64-cuda.tar.gz "$PKG_DIR/"
+
+      - name: Upload Linux/WSL2 CUDA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwentts-linux-x64-cuda
+          path: qwentts-linux-x64-cuda.tar.gz
+
+  build-windows-cuda:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: ${{ inputs.cuda_version || '12.6.3' }}
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "thrust", "visual_studio_integration"]'
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja is installed
+        shell: pwsh
+        run: |
+          if (!(Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y
+          }
+          ninja --version
+
+      - name: Configure and build with CMake + Ninja
+        shell: pwsh
+        run: |
+          $archs = "${{ inputs.cuda_architectures }}"
+          if ([string]::IsNullOrWhiteSpace($archs)) {
+            $archs = "75-real;80-real;86-real;89-real;89-virtual"
+          }
+          Write-Host "Using CMAKE_CUDA_ARCHITECTURES=$archs CUDA_PATH=$env:CUDA_PATH"
+          cmake -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DGGML_CUDA=ON `
+            -DGGML_NATIVE=OFF `
+            -DGGML_AVX2=ON `
+            "-DCMAKE_CUDA_ARCHITECTURES=$archs"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --build build --target tts-server qwen-tts qwen-codec quantize test-abi-c -j
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run C ABI smoke test
+        shell: pwsh
+        run: .\build\test-abi-c.exe
+
+      - name: Package Windows CUDA bundle
+        shell: pwsh
+        run: |
+          $pkgDir = "dist\qwentts-windows-x64-cuda"
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+          Copy-Item build\tts-server.exe, build\qwen-tts.exe, build\qwen-codec.exe, build\quantize.exe -Destination $pkgDir
+          Copy-Item build\*ggml*.dll -Destination $pkgDir -ErrorAction SilentlyContinue
+          $cudaBin = Join-Path $env:CUDA_PATH "bin"
+          if (Test-Path $cudaBin) {
+            Copy-Item (Join-Path $cudaBin "cudart64_*.dll") -Destination $pkgDir -ErrorAction SilentlyContinue
+            Copy-Item (Join-Path $cudaBin "cublas64_*.dll") -Destination $pkgDir -ErrorAction SilentlyContinue
+            Copy-Item (Join-Path $cudaBin "cublasLt64_*.dll") -Destination $pkgDir -ErrorAction SilentlyContinue
+          }
+          Copy-Item panel.html, README.md -Destination $pkgDir
+          @'
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          if "%~2"=="" (
+            echo Usage: %~nx0 ^<talker-model.gguf^> ^<codec-tokenizer.gguf^> [extra tts-server args...]
+            echo Example: %~nx0 models\qwen-talker-0.6b-base-Q8_0.gguf models\qwen-tokenizer-12hz-Q8_0.gguf
+            exit /b 1
+          )
+          set "MODEL=%~1"
+          set "CODEC=%~2"
+          echo Starting Qwen3-TTS server at http://localhost:8080/
+          start "" http://localhost:8080/
+          tts-server.exe --model "%MODEL%" --codec "%CODEC%" --host 0.0.0.0 --port 8080 %3 %4 %5 %6 %7 %8 %9
+          '@ | Set-Content -Path (Join-Path $pkgDir "start-server.bat") -Encoding Ascii
+          Compress-Archive -Path $pkgDir -DestinationPath qwentts-windows-x64-cuda.zip -Force
+          Get-ChildItem $pkgDir
+          Get-Item qwentts-windows-x64-cuda.zip
+
+      - name: Upload Windows CUDA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwentts-windows-x64-cuda
+          path: qwentts-windows-x64-cuda.zip
+
+  release:
+    needs: [build-linux-cuda, build-windows-cuda]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true

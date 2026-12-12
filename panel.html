@@ -1,0 +1,1064 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Qwen3-TTS 控制台</title>
+<style>
+  :root {
+    --bg: #0f1117;
+    --panel: #181b24;
+    --panel-2: #1f2330;
+    --border: #2a3042;
+    --text: #e6e9f2;
+    --muted: #8f98b2;
+    --accent: #5b8cff;
+    --accent-hover: #4677f5;
+    --danger: #e55353;
+    --ok: #38c172;
+    --warn: #f59e0b;
+    --radius: 12px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .wrap {
+    max-width: 1120px;
+    margin: 0 auto;
+    padding: 20px 18px 48px;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 18px;
+    padding-bottom: 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+  }
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(56,193,114,.7); }
+  .dot.err { background: var(--danger); }
+  .conn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  input[type="text"], input[type="number"], select, textarea {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 11px;
+    font-size: 14px;
+    outline: none;
+    transition: border-color .15s;
+  }
+  input:focus, select:focus, textarea:focus {
+    border-color: var(--accent);
+  }
+  button {
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    color: var(--text);
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 14px;
+    font-weight: 500;
+    transition: background .15s, border-color .15s, opacity .15s;
+  }
+  button:hover:not(:disabled) {
+    background: #272d3d;
+    border-color: #3c4661;
+  }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  button.primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: var(--accent-hover);
+  }
+  button.danger {
+    background: rgba(229, 83, 83, 0.14);
+    border-color: rgba(229, 83, 83, 0.45);
+    color: #ff8686;
+  }
+  button.danger:hover:not(:disabled) {
+    background: rgba(229, 83, 83, 0.26);
+  }
+  button.small { padding: 5px 10px; font-size: 12px; }
+  .grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr);
+    gap: 16px;
+  }
+  .grid > * { min-width: 0; }
+  @media (max-width: 860px) {
+    .grid { grid-template-columns: minmax(0, 1fr); }
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px;
+    margin-bottom: 16px;
+  }
+  .card-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 0 0 12px;
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .row {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-bottom: 12px;
+  }
+  .field label {
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  textarea {
+    width: 100%;
+    min-height: 140px;
+    resize: vertical;
+    font-family: inherit;
+    line-height: 1.6;
+  }
+  .param-row {
+    margin-bottom: 12px;
+  }
+  .param-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 13px;
+    margin-bottom: 4px;
+  }
+  .param-head span.hint {
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .param-ctrl {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .param-ctrl input[type="range"] {
+    flex: 1;
+    accent-color: var(--accent);
+  }
+  .param-ctrl input[type="number"] {
+    width: 82px;
+    padding: 5px 8px;
+    font-size: 13px;
+    text-align: right;
+  }
+  .presets {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+  }
+  .metrics {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    margin-top: 12px;
+  }
+  @media (max-width: 600px) {
+    .metrics { grid-template-columns: repeat(2, 1fr); }
+  }
+  .metric {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .metric .k { font-size: 11px; color: var(--muted); }
+  .metric .v { font-size: 16px; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .player-box {
+    margin-top: 12px;
+    padding: 12px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+  }
+  audio {
+    width: 100%;
+    height: 38px;
+    margin-top: 6px;
+  }
+  .status-line {
+    font-size: 13px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .status-line.error { color: #ff8686; }
+  .voice-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .voice-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .voice-chip.active {
+    border-color: var(--accent);
+    background: rgba(91, 140, 255, 0.16);
+  }
+  .voice-chip .del {
+    color: var(--muted);
+    font-weight: 700;
+    padding: 0 3px;
+    border-radius: 4px;
+  }
+  .voice-chip .del:hover { color: #ff8686; background: rgba(229,83,83,.2); }
+  .tabs {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 10px;
+  }
+  .tab {
+    padding: 5px 10px;
+    font-size: 12px;
+    border-radius: 6px;
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .tab.active {
+    background: rgba(91,140,255,.16);
+    border-color: var(--accent);
+    color: var(--text);
+  }
+  .hist-item {
+    padding: 10px 12px;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    margin-bottom: 8px;
+    min-width: 0;
+    overflow: hidden;
+  }
+  .hist-meta {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    margin-bottom: 4px;
+    flex-wrap: wrap;
+  }
+  .hist-text {
+    font-size: 13px;
+    margin-bottom: 6px;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    cursor: pointer;
+  }
+  .hist-text.expanded {
+    display: block;
+    -webkit-line-clamp: unset;
+    white-space: pre-wrap;
+  }
+  .file-input {
+    font-size: 12px;
+    color: var(--muted);
+    width: 100%;
+  }
+  .muted { color: var(--muted); font-size: 12px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>Qwen3-TTS 控制台</h1>
+      <span class="badge"><span id="statusDot" class="dot"></span><span id="modelLabel">未连接</span></span>
+    </div>
+    <div class="conn">
+      <input id="apiBase" type="text" style="width: 240px" placeholder="http://localhost:8080" />
+      <button id="btnRefresh" class="small">刷新连接</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <!-- Left Column: Synthesis + Player + History -->
+    <div>
+      <div class="card">
+        <div class="card-title">
+          <span>文本合成</span>
+          <span class="muted">Ctrl + Enter 快速合成</span>
+        </div>
+
+        <div class="field">
+          <label>
+            <span>输入文本</span>
+            <span id="charCount">0 字</span>
+          </label>
+          <textarea id="inputText" placeholder="在这里输入要朗读的中文或英文文本...">你好，这是一段通过本地 Qwen3-TTS 面板直接合成的语音测试。</textarea>
+        </div>
+
+        <div class="row">
+          <div class="field" style="flex: 1; min-width: 160px; margin-bottom: 0;">
+            <label>音色 (voice)</label>
+            <select id="voiceSelect">
+              <option value="">(默认音色)</option>
+            </select>
+          </div>
+          <div class="field" style="width: 170px; margin-bottom: 0;">
+            <label>输出模式</label>
+            <select id="formatSelect">
+              <option value="pcm" selected>流式 PCM（低延迟）</option>
+              <option value="wav">整段 WAV</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field" style="margin-top: 10px;">
+          <label>
+            <span>风格指令 instructions（可选，CustomVoice / VoiceDesign 生效）</span>
+          </label>
+          <input id="instructInput" type="text" placeholder="例如：温柔、语速稍慢、带笑意（Base 模型留空）" />
+        </div>
+
+        <div class="row" style="margin-top: 12px; margin-bottom: 0;">
+          <button id="btnSpeak" class="primary" style="flex: 1;">▶ 开始合成并播放</button>
+          <button id="btnStop" class="danger" disabled>■ 停止</button>
+          <button id="btnDownload" disabled>↓ 下载 WAV</button>
+        </div>
+
+        <div class="player-box">
+          <div id="statusLine" class="status-line">
+            <span id="statusMsg">就绪</span>
+            <span id="streamBytes"></span>
+          </div>
+          <audio id="audioPlayer" controls></audio>
+          <div class="metrics">
+            <div class="metric"><div class="k">首包延迟 (TTFB)</div><div class="v" id="mTtfb">--</div></div>
+            <div class="metric"><div class="k">总耗时</div><div class="v" id="mTotal">--</div></div>
+            <div class="metric"><div class="k">音频时长</div><div class="v" id="mDur">--</div></div>
+            <div class="metric"><div class="k">实测 RTF</div><div class="v" id="mRtf">--</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>本次历史记录</span>
+          <button id="btnClearHist" class="small">清空</button>
+        </div>
+        <div id="historyList" class="muted">暂无生成记录</div>
+      </div>
+    </div>
+
+    <!-- Right Column: Sampling Params + Voice Clone Registry -->
+    <div>
+      <div class="card">
+        <div class="card-title">
+          <span>采样参数</span>
+          <button id="btnResetParams" class="small">恢复默认</button>
+        </div>
+
+        <div class="presets">
+          <button class="small" data-preset="default">默认 (T=0.9)</button>
+          <button class="small" data-preset="balanced">稳重推荐 (T=0.7, P=0.92)</button>
+          <button class="small" data-preset="expressive">富有起伏 (T=1.05, P=0.95)</button>
+          <button class="small" data-preset="greedy">贪心最稳 (T=0)</button>
+        </div>
+
+        <div class="param-row">
+          <div class="param-head">
+            <span>Temperature（温度）</span>
+            <span class="hint">0 = 贪心 argmax</span>
+          </div>
+          <div class="param-ctrl">
+            <input id="tempRange" type="range" min="0" max="1.5" step="0.05" value="0.9" />
+            <input id="tempNum" type="number" min="0" max="5" step="0.05" value="0.9" />
+          </div>
+        </div>
+
+        <div class="param-row">
+          <div class="param-head">
+            <span>Top-K</span>
+            <span class="hint">0 = 关闭</span>
+          </div>
+          <div class="param-ctrl">
+            <input id="topkRange" type="range" min="0" max="200" step="1" value="50" />
+            <input id="topkNum" type="number" min="0" max="2048" step="1" value="50" />
+          </div>
+        </div>
+
+        <div class="param-row">
+          <div class="param-head">
+            <span>Top-P（核采样）</span>
+            <span class="hint">1.0 = 关闭</span>
+          </div>
+          <div class="param-ctrl">
+            <input id="toppRange" type="range" min="0.1" max="1.0" step="0.01" value="1.0" />
+            <input id="toppNum" type="number" min="0.05" max="1.0" step="0.01" value="1.0" />
+          </div>
+        </div>
+
+        <div class="param-row">
+          <div class="param-head">
+            <span>Repetition Penalty（重复惩罚）</span>
+            <span class="hint">抑制复读/卡顿</span>
+          </div>
+          <div class="param-ctrl">
+            <input id="repRange" type="range" min="1.0" max="1.5" step="0.01" value="1.05" />
+            <input id="repNum" type="number" min="0.5" max="3.0" step="0.01" value="1.05" />
+          </div>
+        </div>
+
+        <div class="param-row">
+          <div class="param-head">
+            <span>Max Frames（最大帧数）</span>
+            <span class="hint" id="maxSecHint">≈ 163.8 秒</span>
+          </div>
+          <div class="param-ctrl">
+            <input id="maxRange" type="range" min="64" max="2048" step="32" value="2048" />
+            <input id="maxNum" type="number" min="16" max="4096" step="1" value="2048" />
+          </div>
+        </div>
+
+        <div class="param-row" style="margin-bottom: 0;">
+          <div class="param-head">
+            <span>Seed（随机种子）</span>
+            <span class="hint">-1 = 每次随机</span>
+          </div>
+          <div class="param-ctrl">
+            <input id="seedNum" type="number" style="flex: 1; text-align: left;" value="-1" />
+            <button id="btnRandSeed" class="small">随机固定</button>
+            <button id="btnNegSeed" class="small">设 -1</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>音色库 / 克隆注册（Base 模型）</span>
+          <button id="btnReloadVoices" class="small">刷新</button>
+        </div>
+
+        <div id="voiceChips" class="voice-list">
+          <span class="muted">加载中...</span>
+        </div>
+
+        <div class="tabs">
+          <button class="tab active" data-vtab="wav">上传 WAV 克隆</button>
+          <button class="tab" data-vtab="latents">上传 .spk + .rvq</button>
+        </div>
+
+        <div class="field">
+          <label>新音色名称 (name)</label>
+          <input id="regName" type="text" placeholder="例如：vertin" />
+        </div>
+
+        <div id="paneWav" class="field">
+          <label>参考音频 (.wav，推荐 3~15 秒干净人声)</label>
+          <input id="regWav" class="file-input" type="file" accept=".wav,audio/wav" />
+        </div>
+
+        <div id="paneLatents" style="display: none;">
+          <div class="field">
+            <label>Speaker Embedding (.spk)</label>
+            <input id="regSpk" class="file-input" type="file" accept=".spk" />
+          </div>
+          <div class="field">
+            <label>RVQ Codes (.rvq)</label>
+            <input id="regRvq" class="file-input" type="file" accept=".rvq" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label>参考音频对应文本 ref_text（强烈建议填写，开启 ICL 高保真克隆）</label>
+          <input id="regRefText" type="text" placeholder="参考音频里说的话..." />
+        </div>
+
+        <div class="row" style="margin-bottom: 0;">
+          <button id="btnRegister" class="primary" style="flex: 1;">+ 注册音色</button>
+        </div>
+        <div id="regStatus" class="muted" style="margin-top: 8px;"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const SAMPLE_RATE = 24000;
+  const $ = (id) => document.getElementById(id);
+
+  // Default API URL: current origin when served over http(s), else localhost:8080
+  const savedBase = localStorage.getItem("qwentts_api_base");
+  const defaultBase = location.protocol.startsWith("http") ? location.origin : "http://localhost:8080";
+  $("apiBase").value = savedBase || defaultBase;
+
+  let abortCtrl = null;
+  let audioCtx = null;
+  let activeSources = [];
+  let lastWavUrl = null;
+  let lastWavName = "qwen3-tts.wav";
+  let voiceTab = "wav";
+  const history = [];
+
+  function apiUrl(path) {
+    return $("apiBase").value.trim().replace(/\/+$/, "") + path;
+  }
+
+  // Pair range & number inputs
+  function bindPair(rangeId, numId, onChange) {
+    const r = $(rangeId), n = $(numId);
+    r.addEventListener("input", () => { n.value = r.value; if (onChange) onChange(parseFloat(n.value)); });
+    n.addEventListener("input", () => { r.value = n.value; if (onChange) onChange(parseFloat(n.value)); });
+  }
+  bindPair("tempRange", "tempNum");
+  bindPair("topkRange", "topkNum");
+  bindPair("toppRange", "toppNum");
+  bindPair("repRange", "repNum");
+  bindPair("maxRange", "maxNum", (v) => {
+    $("maxSecHint").textContent = `≈ ${(v / 12.5).toFixed(1)} 秒`;
+  });
+
+  function updateCharCount() {
+    $("charCount").textContent = `${$("inputText").value.length} 字`;
+  }
+  $("inputText").addEventListener("input", updateCharCount);
+  updateCharCount();
+
+  // Presets
+  const presets = {
+    default:    { temp: 0.9,  topk: 50, topp: 1.0,  rep: 1.05 },
+    balanced:   { temp: 0.7,  topk: 50, topp: 0.92, rep: 1.05 },
+    expressive: { temp: 1.05, topk: 50, topp: 0.95, rep: 1.05 },
+    greedy:     { temp: 0.0,  topk: 50, topp: 1.0,  rep: 1.05 },
+  };
+  function applyPreset(p) {
+    $("tempRange").value = $("tempNum").value = p.temp;
+    $("topkRange").value = $("topkNum").value = p.topk;
+    $("toppRange").value = $("toppNum").value = p.topp;
+    $("repRange").value  = $("repNum").value  = p.rep;
+  }
+  document.querySelectorAll("[data-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => applyPreset(presets[btn.dataset.preset]));
+  });
+  $("btnResetParams").addEventListener("click", () => {
+    applyPreset(presets.default);
+    $("maxRange").value = $("maxNum").value = 2048;
+    $("maxSecHint").textContent = "≈ 163.8 秒";
+    $("seedNum").value = -1;
+  });
+  $("btnRandSeed").addEventListener("click", () => {
+    $("seedNum").value = Math.floor(Math.random() * 2147483647);
+  });
+  $("btnNegSeed").addEventListener("click", () => { $("seedNum").value = -1; });
+
+  // Voice upload tabs
+  document.querySelectorAll("[data-vtab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      voiceTab = btn.dataset.vtab;
+      document.querySelectorAll("[data-vtab]").forEach((b) => b.classList.toggle("active", b === btn));
+      $("paneWav").style.display = voiceTab === "wav" ? "" : "none";
+      $("paneLatents").style.display = voiceTab === "latents" ? "" : "none";
+    });
+  });
+
+  function setStatus(msg, isErr = false) {
+    $("statusMsg").textContent = msg;
+    $("statusLine").classList.toggle("error", isErr);
+  }
+
+  // Encode PCM s16le chunks into standard WAV Blob
+  function encodeWavFromS16Chunks(chunks, totalBytes, sampleRate = SAMPLE_RATE) {
+    const buffer = new ArrayBuffer(44 + totalBytes);
+    const view = new DataView(buffer);
+    const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+    writeStr(0, "RIFF");
+    view.setUint32(4, 36 + totalBytes, true);
+    writeStr(8, "WAVE");
+    writeStr(12, "fmt ");
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);          // PCM
+    view.setUint16(22, 1, true);          // mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);          // block align
+    view.setUint16(34, 16, true);         // bits per sample
+    writeStr(36, "data");
+    view.setUint32(40, totalBytes, true);
+    const out = new Uint8Array(buffer, 44);
+    let offset = 0;
+    for (const c of chunks) {
+      out.set(c, offset);
+      offset += c.byteLength;
+    }
+    return new Blob([buffer], { type: "audio/wav" });
+  }
+
+  function stopPlayback() {
+    if (abortCtrl) {
+      abortCtrl.abort();
+      abortCtrl = null;
+    }
+    for (const src of activeSources) {
+      try { src.stop(); } catch (_) {}
+    }
+    activeSources = [];
+    $("audioPlayer").pause();
+  }
+
+  // Server health, model, voices
+  async function refreshConnection() {
+    localStorage.setItem("qwentts_api_base", $("apiBase").value.trim());
+    $("statusDot").className = "dot";
+    $("modelLabel").textContent = "连接中...";
+    try {
+      const [hRes, mRes] = await Promise.all([
+        fetch(apiUrl("/health")),
+        fetch(apiUrl("/v1/models")),
+      ]);
+      if (!hRes.ok) throw new Error(`HTTP ${hRes.status}`);
+      const mData = mRes.ok ? await mRes.json() : null;
+      const modelId = mData?.data?.[0]?.id || "已连接";
+      $("statusDot").className = "dot ok";
+      $("modelLabel").textContent = modelId;
+      await loadVoices();
+    } catch (e) {
+      $("statusDot").className = "dot err";
+      $("modelLabel").textContent = "连接失败";
+      $("voiceChips").innerHTML = `<span class="muted">无法连接 ${apiUrl("")}：${e.message}</span>`;
+    }
+  }
+
+  async function loadVoices() {
+    const prev = $("voiceSelect").value;
+    try {
+      const res = await fetch(apiUrl("/v1/audio/voices"));
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      const voices = data.voices || [];
+
+      const sel = $("voiceSelect");
+      sel.innerHTML = `<option value="">(默认音色)</option>`;
+      for (const v of voices) {
+        const opt = document.createElement("option");
+        opt.value = v.name;
+        opt.textContent = `${v.name} [${v.kind === "registered" ? "克隆" : "内置"}]`;
+        sel.appendChild(opt);
+      }
+      if ([...sel.options].some((o) => o.value === prev)) {
+        sel.value = prev;
+      } else if (voices.length > 0 && !prev) {
+        sel.value = voices[0].name;
+      }
+
+      const chips = $("voiceChips");
+      if (voices.length === 0) {
+        chips.innerHTML = `<span class="muted">暂无已注册音色（可在下方上传克隆）</span>`;
+      } else {
+        chips.innerHTML = "";
+        for (const v of voices) {
+          const el = document.createElement("span");
+          el.className = "voice-chip" + (sel.value === v.name ? " active" : "");
+          el.innerHTML = `<span>${v.name}</span><span class="muted">${v.kind === "registered" ? "克隆" : "内置"}</span>`;
+          el.addEventListener("click", () => {
+            sel.value = v.name;
+            renderChipSelection();
+          });
+          if (v.kind === "registered") {
+            const del = document.createElement("span");
+            del.className = "del";
+            del.title = "删除音色";
+            del.textContent = "×";
+            del.addEventListener("click", async (ev) => {
+              ev.stopPropagation();
+              if (!confirm(`确定删除已注册音色 "${v.name}"？`)) return;
+              const dr = await fetch(apiUrl(`/v1/audio/voices/${encodeURIComponent(v.name)}`), { method: "DELETE" });
+              if (!dr.ok) alert(`删除失败: HTTP ${dr.status}`);
+              await loadVoices();
+            });
+            el.appendChild(del);
+          }
+          chips.appendChild(el);
+        }
+      }
+    } catch (e) {
+      $("voiceChips").innerHTML = `<span class="muted">拉取音色失败: ${e.message}</span>`;
+    }
+  }
+
+  function renderChipSelection() {
+    const cur = $("voiceSelect").value;
+    document.querySelectorAll(".voice-chip").forEach((el) => {
+      const name = el.firstChild?.textContent;
+      el.classList.toggle("active", name === cur);
+    });
+  }
+  $("voiceSelect").addEventListener("change", renderChipSelection);
+
+  function fileToBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || "");
+        const comma = res.indexOf(",");
+        resolve(comma >= 0 ? res.slice(comma + 1) : res);
+      };
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  $("btnRegister").addEventListener("click", async () => {
+    const name = $("regName").value.trim();
+    const refText = $("regRefText").value.trim();
+    const status = $("regStatus");
+    if (!name) { status.textContent = "请先填写音色名称"; return; }
+    status.textContent = "编码并上传中...";
+    $("btnRegister").disabled = true;
+    try {
+      const payload = { name };
+      if (refText) payload.ref_text = refText;
+      if (voiceTab === "wav") {
+        const f = $("regWav").files[0];
+        if (!f) throw new Error("请选择参考 .wav 文件");
+        payload.wav_b64 = await fileToBase64(f);
+      } else {
+        const fs = $("regSpk").files[0];
+        const fr = $("regRvq").files[0];
+        if (!fs || !fr) throw new Error("请同时选择 .spk 和 .rvq 文件");
+        payload.spk_b64 = await fileToBase64(fs);
+        payload.rvq_b64 = await fileToBase64(fr);
+      }
+      const res = await fetch(apiUrl("/v1/audio/voices"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const text = await res.text();
+      if (!res.ok) throw new Error(text || `HTTP ${res.status}`);
+      status.textContent = `音色 "${name}" 注册成功！`;
+      await loadVoices();
+      $("voiceSelect").value = name;
+      renderChipSelection();
+    } catch (e) {
+      status.textContent = `注册失败：${e.message}`;
+    } finally {
+      $("btnRegister").disabled = false;
+    }
+  });
+
+  function pushHistory(entry) {
+    history.unshift(entry);
+    if (history.length > 12) {
+      const old = history.pop();
+      if (old.url) URL.revokeObjectURL(old.url);
+    }
+    renderHistory();
+  }
+
+  function renderHistory() {
+    const box = $("historyList");
+    if (history.length === 0) {
+      box.innerHTML = `<span class="muted">暂无生成记录</span>`;
+      return;
+    }
+    box.innerHTML = "";
+    for (const h of history) {
+      const div = document.createElement("div");
+      div.className = "hist-item";
+      div.innerHTML = `
+        <div class="hist-meta">
+          <span>${h.time} · 音色: ${h.voice || "默认"} · T=${h.temp} K=${h.topk} P=${h.topp}</span>
+          <span>首包 ${h.ttfb} · ${h.dur}s · RTF ${h.rtf}</span>
+        </div>
+        <div class="hist-text"></div>
+        <div class="row" style="margin-bottom:0;">
+          <audio controls src="${h.url}" style="flex:1; margin-top:0;"></audio>
+          <a href="${h.url}" download="${h.filename}" style="text-decoration:none;">
+            <button class="small" type="button">下载</button>
+          </a>
+        </div>
+      `;
+      const textEl = div.querySelector(".hist-text");
+      textEl.textContent = h.text;
+      textEl.title = "点击展开/收起全文";
+      textEl.addEventListener("click", () => textEl.classList.toggle("expanded"));
+      box.appendChild(div);
+    }
+  }
+
+  $("btnClearHist").addEventListener("click", () => {
+    for (const h of history) if (h.url) URL.revokeObjectURL(h.url);
+    history.length = 0;
+    renderHistory();
+  });
+
+  async function synthesize() {
+    const text = $("inputText").value.trim();
+    if (!text) { setStatus("请输入要合成的文本", true); return; }
+
+    stopPlayback();
+    abortCtrl = new AbortController();
+
+    const format = $("formatSelect").value;
+    const voice = $("voiceSelect").value;
+    const instructions = $("instructInput").value.trim();
+    const temperature = parseFloat($("tempNum").value);
+    const top_k = parseInt($("topkNum").value, 10);
+    const top_p = parseFloat($("toppNum").value);
+    const repetition_penalty = parseFloat($("repNum").value);
+    const max_new_tokens = parseInt($("maxNum").value, 10);
+    const seed = parseInt($("seedNum").value, 10);
+
+    const body = {
+      input: text,
+      response_format: format,
+      temperature,
+      top_k,
+      top_p,
+      repetition_penalty,
+      max_new_tokens,
+    };
+    if (voice) body.voice = voice;
+    if (instructions) body.instructions = instructions;
+    if (!Number.isNaN(seed) && seed !== -1) body.seed = seed;
+
+    $("btnSpeak").disabled = true;
+    $("btnStop").disabled = false;
+    $("btnDownload").disabled = true;
+    $("mTtfb").textContent = "--";
+    $("mTotal").textContent = "--";
+    $("mDur").textContent = "--";
+    $("mRtf").textContent = "--";
+    $("streamBytes").textContent = "";
+    setStatus(format === "pcm" ? "正在流式合成..." : "正在生成 WAV...");
+
+    const t0 = performance.now();
+    let tFirst = null;
+
+    try {
+      const res = await fetch(apiUrl("/v1/audio/speech"), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+        signal: abortCtrl.signal,
+      });
+
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(errText || `HTTP ${res.status}`);
+      }
+
+      let wavBlob;
+      let durSec = 0;
+
+      if (format === "wav") {
+        tFirst = performance.now() - t0;
+        const arr = await res.arrayBuffer();
+        wavBlob = new Blob([arr], { type: "audio/wav" });
+        durSec = Math.max(0, (arr.byteLength - 44) / (SAMPLE_RATE * 2));
+      } else {
+        // Streaming PCM 24kHz mono s16le via Web Audio API
+        if (!audioCtx) {
+          audioCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: SAMPLE_RATE });
+        }
+        if (audioCtx.state === "suspended") {
+          await audioCtx.resume();
+        }
+        let nextTime = audioCtx.currentTime + 0.04;
+        const reader = res.body.getReader();
+        const pcmChunks = [];
+        let totalBytes = 0;
+        let carryByte = null;
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+
+          if (tFirst === null) {
+            tFirst = performance.now() - t0;
+            $("mTtfb").textContent = `${tFirst.toFixed(0)} ms`;
+            setStatus("正在流式接收并播放...");
+          }
+
+          let chunk = value;
+          if (carryByte !== null) {
+            const merged = new Uint8Array(1 + value.byteLength);
+            merged[0] = carryByte;
+            merged.set(value, 1);
+            chunk = merged;
+            carryByte = null;
+          }
+          if (chunk.byteLength % 2 === 1) {
+            carryByte = chunk[chunk.byteLength - 1];
+            chunk = chunk.subarray(0, chunk.byteLength - 1);
+          }
+          if (chunk.byteLength === 0) continue;
+
+          pcmChunks.push(new Uint8Array(chunk));
+          totalBytes += chunk.byteLength;
+          $("streamBytes").textContent = `${(totalBytes / 1024).toFixed(1)} KB`;
+
+          const nSamples = chunk.byteLength / 2;
+          const floatBuf = audioCtx.createBuffer(1, nSamples, SAMPLE_RATE);
+          const ch = floatBuf.getChannelData(0);
+          const dv = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+          for (let i = 0; i < nSamples; i++) {
+            ch[i] = dv.getInt16(i * 2, true) / 32768.0;
+          }
+          const src = audioCtx.createBufferSource();
+          src.buffer = floatBuf;
+          src.connect(audioCtx.destination);
+          const now = audioCtx.currentTime;
+          if (nextTime < now + 0.01) nextTime = now + 0.015;
+          src.start(nextTime);
+          nextTime += floatBuf.duration;
+          activeSources.push(src);
+        }
+
+        durSec = totalBytes / (SAMPLE_RATE * 2);
+        wavBlob = encodeWavFromS16Chunks(pcmChunks, totalBytes, SAMPLE_RATE);
+      }
+
+      const totalMs = performance.now() - t0;
+      const rtf = durSec > 0 ? (totalMs / 1000) / durSec : 0;
+
+      if (lastWavUrl) URL.revokeObjectURL(lastWavUrl);
+      lastWavUrl = URL.createObjectURL(wavBlob);
+      const ts = new Date().toTimeString().slice(0, 8).replace(/:/g, "");
+      lastWavName = `qwen3-tts-${voice || "default"}-${ts}.wav`;
+
+      $("audioPlayer").src = lastWavUrl;
+      if (format === "wav") {
+        $("audioPlayer").play().catch(() => {});
+      }
+      $("btnDownload").disabled = false;
+
+      $("mTtfb").textContent = tFirst !== null ? `${tFirst.toFixed(0)} ms` : "--";
+      $("mTotal").textContent = `${(totalMs / 1000).toFixed(2)} s`;
+      $("mDur").textContent = `${durSec.toFixed(2)} s`;
+      $("mRtf").textContent = rtf > 0 ? rtf.toFixed(3) : "--";
+      setStatus("合成完成");
+
+      // Separate blob URL for history item so revoking lastWavUrl doesn't break history playback
+      const histUrl = URL.createObjectURL(wavBlob);
+      pushHistory({
+        time: new Date().toTimeString().slice(0, 8),
+        text,
+        voice,
+        temp: temperature,
+        topk: top_k,
+        topp: top_p,
+        ttfb: tFirst !== null ? `${tFirst.toFixed(0)}ms` : "--",
+        dur: durSec.toFixed(2),
+        rtf: rtf > 0 ? rtf.toFixed(3) : "--",
+        url: histUrl,
+        filename: lastWavName,
+      });
+    } catch (e) {
+      if (e.name === "AbortError") {
+        setStatus("已中止合成");
+      } else {
+        setStatus(`合成失败：${e.message}`, true);
+      }
+    } finally {
+      $("btnSpeak").disabled = false;
+      $("btnStop").disabled = true;
+      abortCtrl = null;
+    }
+  }
+
+  $("btnSpeak").addEventListener("click", synthesize);
+  $("btnStop").addEventListener("click", stopPlayback);
+  $("btnDownload").addEventListener("click", () => {
+    if (!lastWavUrl) return;
+    const a = document.createElement("a");
+    a.href = lastWavUrl;
+    a.download = lastWavName;
+    a.click();
+  });
+  $("inputText").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      synthesize();
+    }
+  });
+  $("btnRefresh").addEventListener("click", refreshConnection);
+  $("btnReloadVoices").addEventListener("click", loadVoices);
+
+  refreshConnection();
+})();
+</script>
+</body>
+</html>

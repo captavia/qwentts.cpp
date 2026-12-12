@@ -6,9 +6,17 @@ on:
       - local-opt-v1
     tags:
       - "v*"
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
   pull_request:
     branches:
       - local-opt-v1
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE"
   workflow_dispatch:
     inputs:
       cuda_architectures:
@@ -29,12 +37,19 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
+env:
+  SCCACHE_GHA_ENABLED: "true"
+  SCCACHE_IDLE_TIMEOUT: "0"
+
 jobs:
   build-linux-cuda:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Install Ninja and CUDA 12.6 Toolkit
         run: |
@@ -64,12 +79,19 @@ jobs:
             -DGGML_CUDA=ON \
             -DGGML_NATIVE=OFF \
             -DGGML_AVX2=ON \
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache \
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.6/bin/nvcc \
             -DCMAKE_CUDA_ARCHITECTURES="$ARCHS" \
             -DCMAKE_BUILD_RPATH='$ORIGIN'
 
       - name: Build targets
         run: cmake --build build --target tts-server qwen-tts qwen-codec quantize test-abi-c -j "$(nproc)"
+
+      - name: Show sccache stats
+        if: always()
+        run: sccache --show-stats
 
       - name: Run C ABI smoke test
         run: ./build/test-abi-c
@@ -136,6 +158,9 @@ jobs:
           }
           ninja --version
 
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
       - name: Configure and build with CMake + Ninja
         shell: pwsh
         run: |
@@ -149,11 +174,19 @@ jobs:
             -DGGML_CUDA=ON `
             -DGGML_NATIVE=OFF `
             -DGGML_AVX2=ON `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+            -DCMAKE_CUDA_COMPILER_LAUNCHER=sccache `
             "-DCMAKE_CUDA_ARCHITECTURES=$archs"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           cmake --build build --target tts-server qwen-tts qwen-codec quantize test-abi-c -j
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Show sccache stats
+        if: always()
+        shell: pwsh
+        run: sccache --show-stats
 
       - name: Run C ABI smoke test
         shell: pwsh
